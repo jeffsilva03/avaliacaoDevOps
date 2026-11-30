@@ -14,7 +14,7 @@ env:
   VERSAO: ${{ github.ref_name == 'main' && 'prod' || 'dev' }}-${{ github.sha }}
 
 jobs:
-  # CI: Integração Contínua 
+  # ==================== CI: Integração Contínua ====================
   ci:
     name: CI - Validar, Build, Testar e Publicar
     runs-on: ubuntu-latest
@@ -26,14 +26,15 @@ jobs:
         run: |
           test -f index.html  || (echo "index.html não encontrado" && exit 1)
           test -f Dockerfile  || (echo "Dockerfile não encontrado" && exit 1)
+          test -f label.sh    || (echo "label.sh não encontrado" && exit 1)
           grep -qi "<!DOCTYPE html>" index.html || (echo "HTML sem DOCTYPE" && exit 1)
           grep -q "</html>" index.html          || (echo "HTML incompleto" && exit 1)
           grep -q "INSTANCE_LABEL" index.html   || (echo "INSTANCE_LABEL ausente" && exit 1)
           echo "Validação OK"
 
-      - name: Marcar o ambiente na página (DEV ou PROD)
+      - name: Marcar o ambiente e a versão na página
         run: |
-          sed -i "s/const INSTANCE_LABEL = \"/const INSTANCE_LABEL = \"$AMBIENTE - /" index.html
+          sed -i "s/const INSTANCE_LABEL = \"/const INSTANCE_LABEL = \"$AMBIENTE ${GITHUB_SHA::7} - /" index.html
           grep "const INSTANCE_LABEL" index.html
 
       - name: Build da imagem Docker
@@ -41,10 +42,11 @@ jobs:
 
       - name: Testar container (smoke test)
         run: |
-          docker run -d --name teste -p 8080:80 $IMAGE:$VERSAO
+          docker run -d --name teste -p 8080:80 -e INSTANCE_ID=i-teste $IMAGE:$VERSAO
           sleep 5
           curl -fsS http://localhost:8080 | grep -q "INSTANCE_LABEL"
-          echo "Container respondeu corretamente"
+          curl -fsS http://localhost:8080 | grep -q "i-teste"
+          echo "Container respondeu corretamente (página e ID da máquina)"
           docker rm -f teste
 
       - name: Login no Docker Hub
@@ -60,7 +62,7 @@ jobs:
           docker push $IMAGE:$VERSAO
           docker push $IMAGE:$CANAL
 
-  #  CD: Deploy no ambiente da branch 
+  # ==================== CD: Deploy no ambiente da branch ====================
   cd:
     name: CD - Deploy ${{ github.ref_name == 'main' && 'PROD' || 'DEV' }}
     needs: ci
@@ -68,7 +70,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ github.ref_name == 'main' && 'producao' || 'desenvolvimento' }}
     steps:
-      - name: Deploy via SSH na EC2 do ambiente
+      # ---------- DEV: uma EC2, deploy por SSH ----------
+      - name: Deploy via SSH na EC2 DEV
+        if: github.ref_name != 'main'
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.EC2_HOST }}
@@ -82,7 +86,24 @@ jobs:
             docker image prune -f
             sleep 5
             curl -fsS http://localhost/ > /dev/null
-            echo "Deploy ${{ env.AMBIENTE }} concluído - imagem ${{ env.IMAGE }}:${{ env.VERSAO }}"
+            echo "Deploy DEV concluído - imagem ${{ env.IMAGE }}:${{ env.VERSAO }}"
 
-      - name: Verificar página publicada
-        run: curl -fsS http://${{ secrets.EC2_HOST }}/ > /dev/null && echo "Página ${{ env.AMBIENTE }} no ar"
+      - name: Verificar página DEV
+        if: github.ref_name != 'main'
+        run: curl -fsS http://${{ secrets.EC2_HOST }}/ > /dev/null && echo "Página DEV no ar"
+
+      # ---------- PROD: Auto Scaling + Load Balancer ----------
+      - name: Aguardar as máquinas do Auto Scaling atualizarem
+        if: github.ref_name == 'main'
+        run: |
+          VERSAO_CURTA=${GITHUB_SHA::7}
+          echo "Esperando a versão PROD $VERSAO_CURTA aparecer no Load Balancer..."
+          for i in $(seq 1 30); do
+            if curl -fsS http://${{ vars.ALB_DNS }}/ | grep -q "PROD $VERSAO_CURTA"; then
+              echo "Versão nova no ar pelo Load Balancer (tentativa $i)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "A versão nova não apareceu em 5 minutos"
+          exit 1
